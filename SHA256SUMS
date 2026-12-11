@@ -1,0 +1,4 @@
+e292cbbadb62a217be376883099b4c3cf13b605423bffa1c564de8c9a00ef49f  module/globalmenu-gtk4.c
+e59685bf3e8afda85a41ba9eadac465002af1795937b9f51a6bd54c29bd46018  module/globalmenu-options.c
+30ac6dd86e7aa95e4f338b4cdd47b8229312cec759144c9a80c0e28fca2e0bc2  prebuilt/linux-mint-22.3/libglobalmenu-gtk4.so
+bc65a458343328b41abfdef9302eb34d02668fa15754599d618dd17250b0c076  prebuilt/linux-mint-22.3/libglobalmenu-options.so
