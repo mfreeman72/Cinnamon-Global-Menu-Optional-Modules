@@ -67,6 +67,16 @@ typedef struct {
     GType (*label_get_type)(void);
     const char *(*label_get_label)(gpointer);
     GType (*separator_get_type)(void);
+    char **(*application_get_accels_for_action)(gpointer, const char *);
+    GListModel *(*widget_observe_controllers)(gpointer);
+    GType (*shortcut_controller_get_type)(void);
+    gpointer (*shortcut_get_action)(gpointer);
+    gpointer (*shortcut_get_trigger)(gpointer);
+    GType (*named_action_get_type)(void);
+    const char *(*named_action_get_action_name)(gpointer);
+    char *(*shortcut_trigger_to_string)(gpointer);
+    GType (*actionable_get_type)(void);
+    const char *(*actionable_get_action_name)(gpointer);
 
 } Gtk4;
 
@@ -528,6 +538,142 @@ static gboolean item_toggle_state(WindowOptions *options, const char *action,
     return FALSE;
 }
 
+/* A key combination of a shortcut trigger, ready for the panel, or NULL for a
+ * trigger that is not a key combination (a mouse button, a gesture, ...). */
+static char *trigger_accel(gpointer shortcut)
+{
+    gpointer trigger;
+    char *text;
+
+    if (gtk4.shortcut_get_trigger == NULL || gtk4.shortcut_trigger_to_string == NULL)
+        return NULL;
+
+    trigger = gtk4.shortcut_get_trigger(shortcut);
+    if (trigger == NULL)
+        return NULL;
+
+    text = gtk4.shortcut_trigger_to_string(trigger);
+    if (text == NULL)
+        return NULL;
+
+    if (strstr(text, "Button") != NULL || strstr(text, "Scroll") != NULL ||
+        strstr(text, "Pointer") != NULL || strstr(text, "Touchpad") != NULL ||
+        strstr(text, "Motion") != NULL) {
+        g_free(text);
+        return NULL;
+    }
+
+    return text;
+}
+
+/* The shortcut of an action in the shortcut controllers of one widget. */
+static char *controllers_accel(gpointer widget, const char *action)
+{
+    GListModel *model;
+    char *found = NULL;
+    guint i, count;
+
+    model = gtk4.widget_observe_controllers(widget);
+    if (model == NULL)
+        return NULL;
+
+    if (gtk4.shortcut_controller_get_type == NULL || gtk4.shortcut_get_action == NULL ||
+        gtk4.shortcut_get_trigger == NULL || gtk4.named_action_get_type == NULL ||
+        gtk4.named_action_get_action_name == NULL ||
+        gtk4.shortcut_trigger_to_string == NULL) {
+        g_object_unref(model);
+        return NULL;
+    }
+
+    count = g_list_model_get_n_items(model);
+    for (i = 0; i < count && found == NULL; i++) {
+        gpointer controller = g_list_model_get_item(model, i);
+        guint s, shortcuts;
+
+        if (controller == NULL)
+            continue;
+        if (!G_TYPE_CHECK_INSTANCE_TYPE(controller, gtk4.shortcut_controller_get_type())) {
+            g_object_unref(controller);
+            continue;
+        }
+
+        /* A shortcut controller is a list model of its shortcuts. */
+        shortcuts = g_list_model_get_n_items(controller);
+        for (s = 0; s < shortcuts && found == NULL; s++) {
+            gpointer shortcut = g_list_model_get_item(controller, s);
+            gpointer shortcut_action;
+
+            if (shortcut == NULL)
+                continue;
+
+            shortcut_action = gtk4.shortcut_get_action(shortcut);
+            if (shortcut_action != NULL &&
+                G_TYPE_CHECK_INSTANCE_TYPE(shortcut_action, gtk4.named_action_get_type()) &&
+                g_strcmp0(gtk4.named_action_get_action_name(shortcut_action), action) == 0)
+                found = trigger_accel(shortcut);
+
+            g_object_unref(shortcut);
+        }
+
+        g_object_unref(controller);
+    }
+
+    g_object_unref(model);
+    return found;
+}
+
+/* The shortcut of an action anywhere in the widget tree of a window. */
+static char *widget_tree_accel(gpointer widget, const char *action, int depth)
+{
+    char *found;
+    gpointer child;
+
+    if (widget == NULL || depth > 12)
+        return NULL;
+
+    found = controllers_accel(widget, action);
+    if (found != NULL)
+        return found;
+
+    for (child = gtk4.widget_get_first_child(widget); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        found = widget_tree_accel(child, action, depth + 1);
+        if (found != NULL)
+            return found;
+    }
+
+    return NULL;
+}
+
+/* The shortcut of an action, wherever the application keeps it: in the accel
+ * map of the application or in a GtkShortcutController of the window. */
+static char *item_accel(WindowOptions *options, const char *action)
+{
+    char *accel = NULL;
+
+    if (action == NULL)
+        return NULL;
+
+    if (gtk4.application_get_accels_for_action != NULL) {
+        gpointer application = options->window != NULL
+            ? gtk4.window_get_application(options->window) : NULL;
+
+        if (application != NULL) {
+            char **accels = gtk4.application_get_accels_for_action(application, action);
+
+            if (accels != NULL && accels[0] != NULL && accels[0][0] != '\0')
+                accel = g_strdup(accels[0]);
+            g_strfreev(accels);
+        }
+    }
+
+    if (accel == NULL && gtk4.widget_observe_controllers != NULL &&
+        options->window != NULL)
+        accel = widget_tree_accel(options->window, action, 0);
+
+    return accel;
+}
+
 static void add_item(WindowOptions *options, GMenu *target, const char *label,
                      const char *action, GVariant *icon, GVariant *item_target,
                      gboolean toggle, gboolean checked)
@@ -575,6 +721,19 @@ static void add_item(WindowOptions *options, GMenu *target, const char *label,
             g_menu_item_set_attribute_value(item, G_MENU_ATTRIBUTE_TARGET,
                                             item_target);
     }
+    /* The shortcut, so the panel shows it at the end of the row as the
+     * application's own menu does.  A shortcut lives either in the accel map of
+     * the application or - the way libadwaita programs keep it - in a
+     * GtkShortcutController of a widget; both are read here. */
+    {
+        char *accel = item_accel(options, action);
+
+        if (accel != NULL) {
+            g_menu_item_set_attribute(item, "accel", "s", accel);
+            g_free(accel);
+        }
+    }
+
     g_menu_append_item(target, item);
     g_object_unref(item);
 }
@@ -686,6 +845,68 @@ static int append_items(WindowOptions *options, GMenu *target, GMenuModel *sourc
  * the window: the panel shows it instead.
  */
 
+/* Whether a text of a row is a shortcut as applications print it in their own
+ * menu ("Ctrl+,", "F1", "Shift+Ctrl+P"), not a title or a count. */
+static gboolean looks_like_shortcut(const char *text)
+{
+    static const char *const alone[] = {
+        "Esc", "Escape", "Enter", "Return", "Tab", "Space", "Backspace",
+        "Delete", "Insert", "Home", "End", "Print", NULL
+    };
+    int i;
+
+    if (text == NULL || *text == '\0' || strlen(text) > 24)
+        return FALSE;
+    if (strchr(text, ' ') != NULL)
+        return FALSE;
+    if (strchr(text, '+') != NULL)
+        return TRUE;
+
+    if (text[0] == 'F') {
+        for (i = 1; text[i] != '\0'; i++) {
+            if (text[i] < '0' || text[i] > '9')
+                return FALSE;
+        }
+        return i > 1;
+    }
+
+    for (i = 0; alone[i] != NULL; i++) {
+        if (g_strcmp0(text, alone[i]) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* The shortcut a row prints at its end, when the application shows one there
+ * itself (Planify does, for example). */
+static char *shortcut_text_below(gpointer widget, const char *title, int depth)
+{
+    gpointer child;
+
+    if (widget == NULL || depth > 4 || gtk4.label_get_type == NULL)
+        return NULL;
+
+    for (child = gtk4.widget_get_first_child(widget); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        char *found;
+
+        if (G_TYPE_CHECK_INSTANCE_TYPE(child, gtk4.label_get_type())) {
+            const char *value = gtk4.label_get_label(child);
+
+            if (looks_like_shortcut(value) && g_strcmp0(value, title) != 0)
+                return g_strdup(value);
+            continue;
+        }
+
+        found = shortcut_text_below(child, title, depth + 1);
+        if (found != NULL)
+            return found;
+    }
+
+    return NULL;
+}
+
 static void add_widget_item(WindowOptions *options, GMenu *target, gpointer widget,
                             const char *label, gboolean toggle, gboolean checked)
 {
@@ -716,6 +937,26 @@ static void add_widget_item(WindowOptions *options, GMenu *target, gpointer widg
     if (toggle)
         g_menu_item_set_attribute_value(item, "toggle-state",
                                         g_variant_new_int32(checked ? 1 : 0));
+
+    /* A row the application built from a widget chooses its shortcut in one of
+     * two ways: it names an action, or it prints the shortcut in a label. */
+    {
+        char *accel = NULL;
+
+        if (gtk4.actionable_get_type != NULL &&
+            gtk4.actionable_get_action_name != NULL &&
+            G_TYPE_CHECK_INSTANCE_TYPE(widget, gtk4.actionable_get_type()))
+            accel = item_accel(options, gtk4.actionable_get_action_name(widget));
+
+        if (accel == NULL)
+            accel = shortcut_text_below(widget, label, 0);
+
+        if (accel != NULL) {
+            g_menu_item_set_attribute(item, "accel", "s", accel);
+            g_free(accel);
+        }
+    }
+
     g_menu_append_item(target, item);
     g_object_unref(item);
 }
@@ -2105,6 +2346,18 @@ static gboolean symbols_ready(void *gtk)
     gtk4.application_get_windows = dlsym(gtk, "gtk_application_get_windows");
     gtk4.window_get_type = dlsym(gtk, "gtk_window_get_type");
     gtk4.window_get_application = dlsym(gtk, "gtk_window_get_application");
+    gtk4.application_get_accels_for_action =
+        dlsym(gtk, "gtk_application_get_accels_for_action");
+    gtk4.widget_observe_controllers = dlsym(gtk, "gtk_widget_observe_controllers");
+    gtk4.shortcut_controller_get_type = dlsym(gtk, "gtk_shortcut_controller_get_type");
+    gtk4.shortcut_get_action = dlsym(gtk, "gtk_shortcut_get_action");
+    gtk4.shortcut_get_trigger = dlsym(gtk, "gtk_shortcut_get_trigger");
+    gtk4.named_action_get_type = dlsym(gtk, "gtk_named_action_get_type");
+    gtk4.named_action_get_action_name =
+        dlsym(gtk, "gtk_named_action_get_action_name");
+    gtk4.shortcut_trigger_to_string = dlsym(gtk, "gtk_shortcut_trigger_to_string");
+    gtk4.actionable_get_type = dlsym(gtk, "gtk_actionable_get_type");
+    gtk4.actionable_get_action_name = dlsym(gtk, "gtk_actionable_get_action_name");
     gtk4.menu_button_get_type = dlsym(gtk, "gtk_menu_button_get_type");
     gtk4.menu_button_get_menu_model = dlsym(gtk, "gtk_menu_button_get_menu_model");
     gtk4.menu_button_get_popover = dlsym(gtk, "gtk_menu_button_get_popover");

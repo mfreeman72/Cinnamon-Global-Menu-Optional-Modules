@@ -326,6 +326,44 @@ static gboolean is_ancestor(PageBuilder *builder, GtkWidget *page)
 
 static void walk_items(PageBuilder *builder, GtkWidget *widget, int depth);
 
+/*
+ * descendant_accel_text:
+ * The shortcut GTK draws inside a widget menu button, as text ("Ctrl+Q"), or
+ * NULL.
+ *
+ * A button built from a menu model keeps its shortcut in a label of the small
+ * "accelerator" style class: GTK fills it from the application's accelerator
+ * map when the button is made.  GTK keeps that map private, so the text of the
+ * label is the only way in - and it is the text the application shows.
+ */
+static char *descendant_accel_text(GtkWidget *widget, int depth)
+{
+    GList *children, *child;
+    char *text = NULL;
+
+    if (widget == NULL || depth > 8)
+        return NULL;
+
+    if (GTK_IS_LABEL(widget)) {
+        const char *label = gtk_label_get_text(GTK_LABEL(widget));
+
+        if (label != NULL && label[0] != '\0'
+            && gtk_style_context_has_class(gtk_widget_get_style_context(widget),
+                                          "accelerator"))
+            return g_strdup(label);
+    }
+
+    if (!GTK_IS_CONTAINER(widget))
+        return NULL;
+
+    children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (child = children; child != NULL && text == NULL; child = child->next)
+        text = descendant_accel_text(GTK_WIDGET(child->data), depth + 1);
+    g_list_free(children);
+
+    return text;
+}
+
 static void add_model_button(PageBuilder *builder, GtkWidget *widget)
 {
     char *text = NULL;
@@ -413,6 +451,14 @@ static void add_model_button(PageBuilder *builder, GtkWidget *widget)
     if (role == 1 || role == 2)
         g_menu_item_set_attribute_value(item, "toggle-state",
                                         g_variant_new_int32(active ? 1 : 0));
+    {
+        char *accel = descendant_accel_text(widget, 0);
+
+        if (accel != NULL) {
+            g_menu_item_set_attribute(item, "accel", "s", accel);
+            g_free(accel);
+        }
+    }
 
     g_menu_append_item(builder->section, item);
     g_object_unref(item);
@@ -752,6 +798,76 @@ static GIcon *menu_item_icon(GtkMenuItem *item)
     return NULL;
 }
 
+/*
+ * menu_item_accel:
+ * The shortcut GTK draws at the end of a menu item, as an accelerator name
+ * ("<Primary>c"), or NULL.
+ *
+ * A menu item of a widget menu does not hold its shortcut itself: it holds the
+ * path of an entry in the accelerator map, which the application filled from
+ * its builder file or with gtk_accel_map_add_entry().  GTK looks that entry up
+ * when it draws the item, so the same lookup gives the panel the same text -
+ * and it follows the user's keyboard layout and shortcut changes.
+ */
+typedef struct {
+    GClosure *closure;
+    guint key;
+    GdkModifierType mods;
+} ClosureAccel;
+
+static gboolean match_closure(GtkAccelKey *key, GClosure *closure, gpointer data)
+{
+    ClosureAccel *lookup = data;
+
+    if (closure != lookup->closure || key->accel_key == 0)
+        return FALSE;
+
+    lookup->key = key->accel_key;
+    lookup->mods = key->accel_mods;
+    return TRUE;
+}
+
+/*
+ * menu_item_closure_accel:
+ * The shortcut the item carries itself, as an accelerator name, or NULL.
+ *
+ * A builder file (Galculator) and gtk_widget_add_accelerator() give the item a
+ * closure in an accelerator group instead of an accelerator map entry.  GTK
+ * draws those shortcuts too, so they are read from the group.
+ */
+static char *menu_item_closure_accel(GtkMenuItem *item)
+{
+    GList *closures = gtk_widget_list_accel_closures(GTK_WIDGET(item));
+    char *accel = NULL;
+    GList *entry;
+
+    for (entry = closures; entry != NULL && accel == NULL; entry = entry->next) {
+        GtkAccelGroup *group = gtk_accel_group_from_accel_closure(entry->data);
+        ClosureAccel lookup = { entry->data, 0, 0 };
+
+        if (group != NULL
+            && gtk_accel_group_find(group, match_closure, &lookup) != NULL
+            && lookup.key != 0)
+            accel = gtk_accelerator_name(lookup.key, lookup.mods);
+    }
+    g_list_free(closures);
+
+    return accel;
+}
+
+static char *menu_item_accel(GtkMenuItem *item)
+{
+    GtkAccelKey key;
+    const char *path = gtk_menu_item_get_accel_path(item);
+
+    if (path == NULL || path[0] == '\0')
+        return menu_item_closure_accel(item);
+    if (!gtk_accel_map_lookup_entry(path, &key) || key.accel_key == 0)
+        return menu_item_closure_accel(item);
+
+    return gtk_accelerator_name(key.accel_key, key.accel_mods);
+}
+
 static void add_menu_item(PageBuilder *builder, GtkMenuItem *item)
 {
     GtkWidget *submenu = gtk_menu_item_get_submenu(item);
@@ -796,6 +912,7 @@ static void add_menu_item(PageBuilder *builder, GtkMenuItem *item)
         char *name = g_strdup_printf("unity.item%u", builder->buttons->len);
         GMenuItem *entry;
         gboolean checkable = GTK_IS_CHECK_MENU_ITEM(item);
+        char *accel = menu_item_accel(item);
 
         if (builder->bookmarks) {
             char *uri = bookmark_uri_for_item(item, text);
@@ -817,6 +934,12 @@ static void add_menu_item(PageBuilder *builder, GtkMenuItem *item)
 
         if (icon != NULL)
             g_menu_item_set_icon(entry, icon);
+
+        /* The panel shows this at the end of the row, as GTK does. */
+        if (accel != NULL) {
+            g_menu_item_set_attribute(entry, "accel", "s", accel);
+            g_free(accel);
+        }
 
         if (checkable) {
             gboolean active = gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(item));
@@ -1885,6 +2008,35 @@ static GMenu *build_model_menu(GMenuModel *model, GtkWidget *window, int depth);
  * Sections and submenus are copied the same way; nothing of the application's
  * own model is changed.
  */
+/*
+ * action_accel:
+ * The main shortcut of @action, as an accelerator name ("<Primary>q"), or NULL.
+ *
+ * A menu model says which action an item runs; GTK keeps the shortcuts of the
+ * application's actions in the application, and that connection never travels
+ * with the model.  GtkApplication knows it, so the panel can ask it here.
+ */
+static char *action_accel(GtkWidget *window, const char *action)
+{
+    GtkApplication *app;
+    char **accels;
+    char *accel = NULL;
+
+    if (window == NULL || action == NULL || action[0] == '\0')
+        return NULL;
+
+    app = gtk_window_get_application(GTK_WINDOW(window));
+    if (app == NULL)
+        return NULL;
+
+    accels = gtk_application_get_accels_for_action(app, action);
+    if (accels != NULL && accels[0] != NULL && accels[0][0] != '\0')
+        accel = g_strdup(accels[0]);
+    g_strfreev(accels);
+
+    return accel;
+}
+
 static void append_model_items(GMenu *out, GMenuModel *model, GtkWidget *window,
                                int depth)
 {
@@ -1937,6 +2089,14 @@ static void append_model_items(GMenu *out, GMenuModel *model, GtkWidget *window,
             if (action_toggle_state(action, target, &checked)) {
                 g_menu_item_set_attribute_value(item, "toggle-state",
                                                 g_variant_new_int32(checked ? 1 : 0));
+            }
+            {
+                char *accel = action_accel(window, name);
+
+                if (accel != NULL) {
+                    g_menu_item_set_attribute(item, "accel", "s", accel);
+                    g_free(accel);
+                }
             }
 
             if (target != NULL)
