@@ -1431,29 +1431,37 @@ static void keep_menubars_visible(void)
         g_object_set(settings, "gtk-shell-shows-menubar", FALSE, NULL);
 }
 
-/* Give the menu bars back to the shell once the program is no longer ignored. */
-static void hand_menubars_back(void)
+static void on_menubars_owner(GObject *source, GAsyncResult *result, gpointer data)
 {
     GtkSettings *settings = gtk_settings_get_default();
-    GVariant *reply;
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
 
-    if (settings == NULL || session == NULL)
-        return;
-
-    reply = g_dbus_connection_call_sync(
-        session, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-        "org.freedesktop.DBus", "NameHasOwner",
-        g_variant_new("(s)", "com.canonical.AppMenu.Registrar"),
-        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 500, NULL, NULL);
-
+    (void)data;
     if (reply != NULL) {
         gboolean present = FALSE;
 
         g_variant_get(reply, "(b)", &present);
         g_variant_unref(reply);
-        if (present)
+        if (present && settings != NULL)
             g_object_set(settings, "gtk-shell-shows-menubar", TRUE, NULL);
     }
+    if (error != NULL)
+        g_error_free(error);
+}
+
+/* Give the menu bars back to the shell once the program is no longer ignored. */
+static void hand_menubars_back(void)
+{
+    if (gtk_settings_get_default() == NULL || session == NULL)
+        return;
+
+    g_dbus_connection_call(
+        session, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner",
+        g_variant_new("(s)", "com.canonical.AppMenu.Registrar"),
+        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 500, NULL,
+        on_menubars_owner, NULL);
 }
 
 /* --------------------------------------------------------------------- */
@@ -1621,34 +1629,51 @@ static void restore_source_button(WindowOptions *options)
     options->button_hidden = FALSE;
 }
 
+typedef struct {
+    GWeakRef window;
+    WindowOptions *owner;
+} RegisterRequest;
+
 static void on_register_done(GObject *source, GAsyncResult *result, gpointer data)
 {
-    WindowOptions *options = data;
+    RegisterRequest *request = data;
+    GtkWindow *window = g_weak_ref_get(&request->window);
+    WindowOptions *options = window != NULL
+        ? g_object_get_data(G_OBJECT(window), DATA_KEY) : NULL;
     GError *error = NULL;
     GVariant *reply;
 
-    options->registering = FALSE;
+    if (options != request->owner)
+        options = NULL;
 
     reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
-    if (reply != NULL) {
-        options->registered = TRUE;
-        g_variant_unref(reply);
-        hide_source_button(options);
-        return;
-    }
-
-    if (error != NULL) {
-        /* No applet on the bus: the menu is not shown anywhere, so the button
-         * has to come back. */
-        if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))
+    if (options != NULL) {
+        options->registering = FALSE;
+        if (reply != NULL) {
+            options->registered = TRUE;
+            hide_source_button(options);
+        } else if (error != NULL &&
+                   (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+                    g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))) {
+            /* No applet on the bus: the menu is not shown anywhere, so the
+             * button has to come back. */
             restore_source_button(options);
-        g_error_free(error);
+        }
     }
+    if (reply != NULL)
+        g_variant_unref(reply);
+    if (error != NULL)
+        g_error_free(error);
+    if (window != NULL)
+        g_object_unref(window);
+    g_weak_ref_clear(&request->window);
+    g_free(request);
 }
 
 static void register_options(WindowOptions *options)
 {
+    RegisterRequest *request;
+
     if (options->registered || options->registering || session == NULL)
         return;
 
@@ -1660,11 +1685,14 @@ static void register_options(WindowOptions *options)
     options->attempts++;
 
     options->registering = TRUE;
+    request = g_new0(RegisterRequest, 1);
+    request->owner = options;
+    g_weak_ref_init(&request->window, options->window);
     g_dbus_connection_call(
         session, OPTIONS_SERVICE, OPTIONS_OBJECT, OPTIONS_IFACE, "RegisterOptions",
         g_variant_new("(uso)", options->xid,
                       g_dbus_connection_get_unique_name(session), options->path),
-        NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, on_register_done, options);
+        NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, on_register_done, request);
 }
 
 static void unregister_options(WindowOptions *options)
@@ -2194,7 +2222,7 @@ static WindowOptions *allocate_options(GtkWindow *window)
 
     options = g_new0(WindowOptions, 1);
     options->window = window;
-    options->xid = gdk_x11_window_get_xid(gdk_window);
+    options->xid = (guint)gdk_x11_window_get_xid(gdk_window);
     options->wrapper = g_menu_new();
     options->path = g_strdup_printf(EXPORT_PREFIX "%u", next_window_id++);
 
@@ -2688,6 +2716,7 @@ static gboolean tick(gpointer data)
                                   GINT_TO_POINTER(checks + 1));
         } else {
             refresh_options(options);
+            options = g_object_get_data(G_OBJECT(widget), DATA_KEY);
         }
 
         if (options != NULL) {
@@ -2707,10 +2736,51 @@ static gboolean tick(gpointer data)
 /* Module entry point                                                    */
 /* --------------------------------------------------------------------- */
 
-void gtk_module_init(void)
+static void on_applet_presence(GObject *source, GAsyncResult *result, gpointer data)
+{
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+
+    (void)data;
+    if (reply != NULL) {
+        g_variant_get(reply, "(b)", &applet_present);
+        g_variant_unref(reply);
+    }
+    if (error != NULL)
+        g_error_free(error);
+
+    tick(NULL);
+    g_timeout_add_seconds(1, tick, NULL);
+}
+
+static void on_session_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
     GError *error = NULL;
 
+    (void)source;
+    (void)data;
+    session = g_bus_get_finish(result, &error);
+    if (session == NULL) {
+        if (error != NULL)
+            g_error_free(error);
+        return;
+    }
+
+    g_dbus_connection_signal_subscribe(
+        session, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", OPTIONS_SERVICE, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_registry_owner_changed, NULL, NULL);
+
+    /* The applet may already be running when this application starts. */
+    g_dbus_connection_call(
+        session, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner",
+        g_variant_new("(s)", OPTIONS_SERVICE), G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE, 1000, NULL, on_applet_presence, NULL);
+}
+
+void gtk_module_init(void)
+{
     /*
      * A program the applet's settings leave alone has to keep appmenu-gtk-module
      * out as well: that module hides the menu bars of every GTK3 program in
@@ -2724,32 +2794,8 @@ void gtk_module_init(void)
         appmenu_disabled = TRUE;
     }
 
-    session = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
-    if (session == NULL) {
-        if (error != NULL)
-            g_error_free(error);
-        return;
-    }
-
-    g_dbus_connection_signal_subscribe(
-        session, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
-        "/org/freedesktop/DBus", OPTIONS_SERVICE, G_DBUS_SIGNAL_FLAGS_NONE,
-        on_registry_owner_changed, NULL, NULL);
-
-    /* The applet may already be running when this application starts. */
-    {
-        GVariant *reply = g_dbus_connection_call_sync(
-            session, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "NameHasOwner",
-            g_variant_new("(s)", OPTIONS_SERVICE), G_VARIANT_TYPE("(b)"),
-            G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-
-        if (reply != NULL) {
-            g_variant_get(reply, "(b)", &applet_present);
-            g_variant_unref(reply);
-        }
-    }
-
+    /* Applications show their menus themselves; a menu of a header bar button
+     * can only be caught as it is shown. */
     /* Applications show their menus themselves; a menu of a header bar button
      * can only be caught as it is shown. */
     {
@@ -2760,7 +2806,5 @@ void gtk_module_init(void)
         g_type_class_unref(menu_class);
     }
 
-
-    tick(NULL);
-    g_timeout_add(1000, tick, NULL);
+    g_bus_get(G_BUS_TYPE_SESSION, NULL, on_session_ready, NULL);
 }

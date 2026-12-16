@@ -31,7 +31,27 @@
 #define OPTIONS_OBJECT "/org/cinnamon/GlobalMenu"
 #define OPTIONS_IFACE "org.cinnamon.GlobalMenu.Options"
 #define EXPORT_PREFIX "/org/cinnamon/GlobalMenu/options/"
+#define LAYOUT_PREFIX "/org/cinnamon/GlobalMenu/layout/"
+#define LAYOUT_IFACE "org.cinnamon.GlobalMenu.Layout"
 #define DATA_KEY "globalmenu-gtk4-options"
+#define REJECTED_KEY "globalmenu-rejected"
+
+/* The layout of the button rows read from a widget popover, as JSON.  The
+ * applet reads it from a second D-Bus object next to the menu model; the
+ * buttons name the actions of the model they stand for. */
+static const char layout_xml[] =
+    "<node>"
+    "  <interface name=\"org.cinnamon.GlobalMenu.Layout\">"
+    "    <method name=\"GetLayout\">"
+    "      <arg type=\"s\" name=\"layout\" direction=\"out\"/>"
+    "    </method>"
+    "  </interface>"
+    "</node>";
+
+typedef struct {
+    GString *json;
+    guint groups;
+} LayoutBuilder;
 
 /* A menu needs this much of the shape of an application menu (About,
  * Preferences, Quit, ...) before it is taken for one, so that the split button
@@ -66,6 +86,7 @@ typedef struct {
     gboolean (*widget_activate)(gpointer);
     GType (*label_get_type)(void);
     const char *(*label_get_label)(gpointer);
+    char **(*widget_get_css_classes)(gpointer);
     GType (*separator_get_type)(void);
     char **(*application_get_accels_for_action)(gpointer, const char *);
     GListModel *(*widget_observe_controllers)(gpointer);
@@ -114,6 +135,9 @@ typedef struct {
     gboolean seen;
     guint attempts;
     guint next_item;
+    char *layout_path;
+    char *layout_json;    /* owned; the button rows of the widget popovers */
+    guint layout_registration_id;
     GPtrArray *menus;     /* MenuEntry* */
 } WindowOptions;
 
@@ -424,7 +448,7 @@ static gboolean on_item_activate(GSimpleAction *action, GVariant *parameter,
             g_signal_emit_by_name(widget, "clicked");
         else if (g_signal_lookup("activated", G_OBJECT_TYPE(widget)) != 0)
             g_signal_emit_by_name(widget, "activated");
-        else
+        else if (gtk4.widget_activate != NULL)
             gtk4.widget_activate(widget);
         g_object_unref(widget);
         return TRUE;
@@ -907,8 +931,142 @@ static char *shortcut_text_below(gpointer widget, const char *title, int depth)
     return NULL;
 }
 
-static void add_widget_item(WindowOptions *options, GMenu *target, gpointer widget,
-                            const char *label, gboolean toggle, gboolean checked)
+static gboolean can_read_property(gpointer widget, const char *name);
+
+static gboolean widget_clickable(gpointer widget)
+{
+    return g_signal_lookup("clicked", G_OBJECT_TYPE(widget)) != 0 ||
+           g_signal_lookup("activated", G_OBJECT_TYPE(widget)) != 0 ||
+           g_signal_lookup("toggled", G_OBJECT_TYPE(widget)) != 0;
+}
+
+static gboolean widget_enabled(gpointer widget)
+{
+    gboolean sensitive = TRUE;
+
+    if (can_read_property(widget, "sensitive"))
+        g_object_get(widget, "sensitive", &sensitive, NULL);
+    return sensitive;
+}
+
+static char *widget_tooltip(gpointer widget)
+{
+    char *value = NULL;
+
+    if (can_read_property(widget, "tooltip-text")) {
+        g_object_get(widget, "tooltip-text", &value, NULL);
+        if (value != NULL && *value == '\0') {
+            g_free(value);
+            value = NULL;
+        }
+    }
+    return value;
+}
+
+static char *widget_icon_name(gpointer widget, int depth)
+{
+    gpointer child;
+
+    if (widget == NULL || depth > 3)
+        return NULL;
+    if (can_read_property(widget, "icon-name")) {
+        char *value = NULL;
+
+        g_object_get(widget, "icon-name", &value, NULL);
+        if (value != NULL && *value != '\0')
+            return value;
+        g_free(value);
+    }
+    for (child = gtk4.widget_get_first_child(widget); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        char *value = widget_icon_name(child, depth + 1);
+
+        if (value != NULL)
+            return value;
+    }
+    return NULL;
+}
+
+static char *widget_action_hint(gpointer widget)
+{
+    if (gtk4.actionable_get_type != NULL &&
+        gtk4.actionable_get_action_name != NULL &&
+        G_TYPE_CHECK_INSTANCE_TYPE(widget, gtk4.actionable_get_type())) {
+        const char *name = gtk4.actionable_get_action_name(widget);
+
+        if (name != NULL && *name != '\0')
+            return g_strdup(name);
+    }
+    return NULL;
+}
+
+static void json_append_string(GString *out, const char *value)
+{
+    const unsigned char *at = (const unsigned char *)(value != NULL ? value : "");
+
+    g_string_append_c(out, '"');
+    for (; *at != '\0'; at++) {
+        switch (*at) {
+        case '"': g_string_append(out, "\\\""); break;
+        case '\\': g_string_append(out, "\\\\"); break;
+        case '\b': g_string_append(out, "\\b"); break;
+        case '\f': g_string_append(out, "\\f"); break;
+        case '\n': g_string_append(out, "\\n"); break;
+        case '\r': g_string_append(out, "\\r"); break;
+        case '\t': g_string_append(out, "\\t"); break;
+        default:
+            if (*at < 0x20)
+                g_string_append_printf(out, "\\u%04x", *at);
+            else
+                g_string_append_c(out, *at);
+        }
+    }
+    g_string_append_c(out, '"');
+}
+
+/* The orientation of a widget, or -1 when it has none (not a box). */
+static int widget_orientation(gpointer widget)
+{
+    gint orientation = -1;
+
+    if (!can_read_property(widget, "orientation"))
+        return -1;
+    g_object_get(widget, "orientation", &orientation, NULL);
+    return orientation;
+}
+
+/*
+ * horizontal_button_row:
+ * Collect the buttons of @parent when it is a horizontal row of two or more
+ * buttons (or a grid of them), and nothing else.  A row that also holds a
+ * label or an entry is left alone: it is part of a form, not a button row.
+ */
+static gboolean horizontal_button_row(gpointer parent, GPtrArray *buttons)
+{
+    gpointer child;
+    const char *type = G_OBJECT_TYPE_NAME(parent);
+    gboolean grid = type != NULL && strstr(type, "Grid") != NULL;
+
+    if (!grid && widget_orientation(parent) != 0)
+        return FALSE;
+
+    for (child = gtk4.widget_get_first_child(parent); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        if (!gtk4.widget_get_visible(child))
+            continue;
+        if (gtk4.separator_get_type != NULL &&
+            G_TYPE_CHECK_INSTANCE_TYPE(child, gtk4.separator_get_type()))
+            continue;
+        if (!widget_clickable(child))
+            return FALSE;
+        g_ptr_array_add(buttons, child);
+    }
+
+    return buttons->len >= 2;
+}
+
+static guint add_widget_item(WindowOptions *options, GMenu *target, gpointer widget,
+                             const char *label, gboolean toggle, gboolean checked)
 {
     ItemAction *data;
     GSimpleAction *simple;
@@ -933,10 +1091,30 @@ static void add_widget_item(WindowOptions *options, GMenu *target, gpointer widg
     g_object_unref(simple);
 
     g_snprintf(full, sizeof full, "unity.%s", name);
-    item = g_menu_item_new(label, full);
+    item = g_menu_item_new(label != NULL ? label : "", full);
     if (toggle)
         g_menu_item_set_attribute_value(item, "toggle-state",
                                         g_variant_new_int32(checked ? 1 : 0));
+    if (!widget_enabled(widget))
+        g_menu_item_set_attribute_value(item, "enabled", g_variant_new_boolean(FALSE));
+
+    /* A widget button often shows an icon instead of text; the icon is passed
+     * to the panel the same way a model menu passes one. */
+    {
+        char *icon_name = widget_icon_name(widget, 0);
+
+        if (icon_name != NULL) {
+            GIcon *icon = g_themed_icon_new(icon_name);
+            GVariant *serialized = g_icon_serialize(icon);
+
+            if (serialized != NULL) {
+                g_menu_item_set_attribute_value(item, "icon", serialized);
+                g_variant_unref(serialized);
+            }
+            g_object_unref(icon);
+            g_free(icon_name);
+        }
+    }
 
     /* A row the application built from a widget chooses its shortcut in one of
      * two ways: it names an action, or it prints the shortcut in a label. */
@@ -959,6 +1137,7 @@ static void add_widget_item(WindowOptions *options, GMenu *target, gpointer widg
 
     g_menu_append_item(target, item);
     g_object_unref(item);
+    return index;
 }
 
 /* The text inside a row, however deeply the application buried its label. */
@@ -1014,8 +1193,7 @@ static char *plain_text(const char *text)
             g_string_append_c(out, '\'');
             at += 5;
         } else {
-            g_string_append_c(out, *at);
-            at++;
+            g_string_append_c(out, *at++);
         }
     }
 
@@ -1078,14 +1256,127 @@ static char *widget_text(gpointer widget)
     return text;
 }
 
+/*
+ * add_button_row:
+ * Turn @parent into a set of menu items and a layout group when it is a
+ * horizontal row of buttons.  Returns -1 when @parent is not such a row.
+ */
+static int add_button_row(WindowOptions *options, GMenu *menu, gpointer parent,
+                          LayoutBuilder *builder)
+{
+    GPtrArray *row;
+    GString *group;
+    gboolean is_row;
+    guint k, count = 0;
+
+    if (builder == NULL)
+        return -1;
+
+    row = g_ptr_array_new();
+    is_row = horizontal_button_row(parent, row);
+    if (!is_row) {
+        g_ptr_array_free(row, TRUE);
+        return -1;
+    }
+
+    group = g_string_new("{\"buttons\":[");
+    for (k = 0; k < row->len; k++) {
+        gpointer button = g_ptr_array_index(row, k);
+        char *text = widget_text(button);
+        char *tooltip = widget_tooltip(button);
+        char *icon = widget_icon_name(button, 0);
+        char *hint = widget_action_hint(button);
+        char **classes = NULL;
+        gboolean toggle = FALSE, checked = FALSE;
+        gboolean enabled = widget_enabled(button);
+        guint index;
+
+        if ((text == NULL || *text == '\0') &&
+            (tooltip == NULL || *tooltip == '\0') && icon == NULL) {
+            g_free(text);
+            g_free(tooltip);
+            g_free(icon);
+            g_free(hint);
+            continue;
+        }
+
+        if (gtk4.widget_get_css_classes != NULL)
+            classes = gtk4.widget_get_css_classes(button);
+
+        if (can_read_property(button, "active")) {
+            gboolean active = FALSE;
+
+            g_object_get(button, "active", &active, NULL);
+            toggle = TRUE;
+            checked = active;
+        }
+
+        index = add_widget_item(options, menu, button,
+            text != NULL ? skip_underscores(text)
+                         : (tooltip != NULL ? skip_underscores(tooltip) : ""),
+            toggle, checked);
+        if (count > 0)
+            g_string_append_c(group, ',');
+        g_string_append_printf(group,
+            "{\"action\":\"unity.item%u\",\"name\":", index);
+        json_append_string(group, hint);
+        g_string_append(group, ",\"label\":");
+        json_append_string(group, text != NULL ? skip_underscores(text) : "");
+        g_string_append(group, ",\"tooltip\":");
+        json_append_string(group, tooltip);
+        g_string_append(group, ",\"icon\":");
+        json_append_string(group, icon);
+        g_string_append(group, ",\"classes\":[");
+        if (classes != NULL) {
+            guint c;
+            for (c = 0; classes[c] != NULL; c++) {
+                if (c > 0)
+                    g_string_append_c(group, ',');
+                json_append_string(group, classes[c]);
+            }
+        }
+        g_string_append_c(group, ']');
+        g_string_append_printf(group,
+            ",\"enabled\":%s,\"toggle\":%s,\"checked\":%s}",
+            enabled ? "true" : "false",
+            toggle ? "true" : "false",
+            checked ? "true" : "false");
+        count++;
+        g_free(text);
+        g_free(tooltip);
+        g_free(icon);
+        g_free(hint);
+        if (classes != NULL)
+            g_strfreev(classes);
+    }
+
+    if (count > 0) {
+        g_string_append(group, "]}");
+        if (builder->groups > 0)
+            g_string_append_c(builder->json, ',');
+        g_string_append(builder->json, group->str);
+        builder->groups++;
+    }
+    g_string_free(group, TRUE);
+    g_ptr_array_free(row, TRUE);
+    return (int)count;
+}
+
 static int build_widget_menu(WindowOptions *options, GMenu *menu, gpointer parent,
-                             int depth)
+                             int depth, LayoutBuilder *builder)
 {
     gpointer child;
     int added = 0;
 
     if (parent == NULL || depth > 4)
         return 0;
+
+    if (builder != NULL && depth > 0) {
+        int added_row = add_button_row(options, menu, parent, builder);
+
+        if (added_row >= 0)
+            return added_row;
+    }
 
     for (child = gtk4.widget_get_first_child(parent); child != NULL;
          child = gtk4.widget_get_next_sibling(child)) {
@@ -1102,9 +1393,8 @@ static int build_widget_menu(WindowOptions *options, GMenu *menu, gpointer paren
         /* Rows are often wrapped in a box or a list; the clickable widget is
          * the one that carries the "clicked" (or libadwaita's "activated")
          * signal. */
-        if (g_signal_lookup("clicked", G_OBJECT_TYPE(child)) == 0 &&
-            g_signal_lookup("activated", G_OBJECT_TYPE(child)) == 0) {
-            added += build_widget_menu(options, menu, child, depth + 1);
+        if (!widget_clickable(child)) {
+            added += build_widget_menu(options, menu, child, depth + 1, builder);
             continue;
         }
 
@@ -1127,6 +1417,38 @@ static int build_widget_menu(WindowOptions *options, GMenu *menu, gpointer paren
         added++;
     }
 
+    return added;
+}
+
+/*
+ * collect_layout_rows:
+ * Find the horizontal button rows of a model popover (the custom widgets a
+ * GtkPopoverMenu carries for its "custom" menu items) and add them to the menu
+ * and to the layout.
+ */
+static int collect_layout_rows(WindowOptions *options, GMenu *menu, gpointer parent,
+                               int depth, LayoutBuilder *builder)
+{
+    gpointer child;
+    int added;
+
+    if (parent == NULL || depth > 16)
+        return 0;
+
+    added = add_button_row(options, menu, parent, builder);
+    if (added >= 0)
+        return added;
+
+    added = 0;
+    for (child = gtk4.widget_get_first_child(parent); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        if (!gtk4.widget_get_visible(child))
+            continue;
+        if (gtk4.separator_get_type != NULL &&
+            G_TYPE_CHECK_INSTANCE_TYPE(child, gtk4.separator_get_type()))
+            continue;
+        added += collect_layout_rows(options, menu, child, depth + 1, builder);
+    }
     return added;
 }
 
@@ -1174,27 +1496,80 @@ static guint popover_widget_signature(gpointer parent, int depth)
     for (child = gtk4.widget_get_first_child(parent); child != NULL;
          child = gtk4.widget_get_next_sibling(child)) {
         char *text;
+        char *tooltip;
+        gboolean active = FALSE;
 
         if (!gtk4.widget_get_visible(child))
             continue;
 
-        if (g_signal_lookup("clicked", G_OBJECT_TYPE(child)) == 0 &&
-            g_signal_lookup("activated", G_OBJECT_TYPE(child)) == 0) {
+        if (!widget_clickable(child)) {
             hash = hash * 31 + popover_widget_signature(child, depth + 1);
             continue;
         }
 
         text = widget_text(child);
-        if (text != NULL) {
-            hash = hash * 31 + g_str_hash(text);
-            if (can_read_property(child, "active")) {
-                gboolean active = FALSE;
+        tooltip = widget_tooltip(child);
+        if (can_read_property(child, "active"))
+            g_object_get(child, "active", &active, NULL);
+        hash = hash * 31 + g_str_hash(text != NULL ? text : "");
+        hash = hash * 31 + g_str_hash(tooltip != NULL ? tooltip : "");
+        hash = hash * 31 + (widget_enabled(child) ? 1 : 0);
+        hash = hash * 31 + (active ? 1 : 0);
+        g_free(text);
+        g_free(tooltip);
+    }
 
-                g_object_get(child, "active", &active, NULL);
-                hash = hash * 31 + (active ? 1 : 0);
-            }
+    return hash;
+}
+
+/*
+ * model_rows_signature:
+ * A hash of the button rows a model popover carries as custom widgets, so a
+ * changed checked state or label is sent to the panel.
+ */
+static guint model_rows_signature(gpointer parent, int depth)
+{
+    gpointer child;
+    GPtrArray *row;
+    guint hash = 0;
+    guint k;
+
+    if (parent == NULL || depth > 16)
+        return 0;
+
+    row = g_ptr_array_new();
+    if (horizontal_button_row(parent, row)) {
+        for (k = 0; k < row->len; k++) {
+            gpointer button = g_ptr_array_index(row, k);
+            char *text = widget_text(button);
+            char *tooltip = widget_tooltip(button);
+            char *icon = widget_icon_name(button, 0);
+            gboolean active = FALSE;
+
+            if (can_read_property(button, "active"))
+                g_object_get(button, "active", &active, NULL);
+            hash = hash * 31 + g_str_hash(text != NULL ? text : "");
+            hash = hash * 31 + g_str_hash(tooltip != NULL ? tooltip : "");
+            hash = hash * 31 + g_str_hash(icon != NULL ? icon : "");
+            hash = hash * 31 + (widget_enabled(button) ? 1 : 0);
+            hash = hash * 31 + (active ? 1 : 0);
             g_free(text);
+            g_free(tooltip);
+            g_free(icon);
         }
+        g_ptr_array_free(row, TRUE);
+        return hash;
+    }
+    g_ptr_array_free(row, TRUE);
+
+    for (child = gtk4.widget_get_first_child(parent); child != NULL;
+         child = gtk4.widget_get_next_sibling(child)) {
+        if (!gtk4.widget_get_visible(child))
+            continue;
+        if (gtk4.separator_get_type != NULL &&
+            G_TYPE_CHECK_INSTANCE_TYPE(child, gtk4.separator_get_type()))
+            continue;
+        hash = hash * 31 + model_rows_signature(child, depth + 1);
     }
 
     return hash;
@@ -1371,18 +1746,40 @@ static guint model_signature(WindowOptions *options, GMenuModel *model)
 }
 
 /*
+ * common_menu_word:
+ * Whether @word names a menu a menu bar usually has.  In a longer menu title
+ * the word is left out, so "Search Options" becomes "Search" instead of
+ * looking like two menus in the panel.
+ */
+static gboolean common_menu_word(const char *word)
+{
+    static const char * const words[] = {
+        "File", "Edit", "View", "Search", "Options", "Tools", "Window",
+        "Playback", "Help", NULL
+    };
+    guint i;
+
+    for (i = 0; words[i] != NULL; i++) {
+        if (g_ascii_strcasecmp(word, words[i]) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
  * menu_label_name:
  * The name a button's own label gives its menu.
  *
  * Applications label a menu button "Menu" alone when the label says nothing
  * about what the button holds; such a menu is the application's own, so it
- * joins the Options menu.  A label that carries the word next to others names
- * the menu with the other words: "Main Menu" becomes "Main".  NULL means the
- * label does not carry the word at all.
+ * joins the Options menu.  A longer label drops "Menu" and the words of the
+ * menus a menu bar usually has: "Main Menu" becomes "Main" and "Search
+ * Options" becomes "Search".  One word always remains.  NULL means the label
+ * does not carry any of those words.
  */
 static char *menu_label_name(const char *label)
 {
-    char **words, *name;
+    char **words, *name, *first = NULL;
     GString *kept;
     guint total = 0, kept_words = 0, i;
 
@@ -1391,11 +1788,19 @@ static char *menu_label_name(const char *label)
     kept = g_string_new(NULL);
 
     for (i = 0; words[i] != NULL; i++) {
+        if (words[i][0] != '\0')
+            total++;
+    }
+
+    for (i = 0; words[i] != NULL; i++) {
         if (words[i][0] == '\0')
             continue;
-
-        total++;
         if (g_ascii_strcasecmp(words[i], "Menu") == 0)
+            continue;
+
+        if (first == NULL)
+            first = words[i];
+        if (total > 1 && common_menu_word(words[i]))
             continue;
 
         if (kept_words > 0)
@@ -1404,22 +1809,30 @@ static char *menu_label_name(const char *label)
         kept_words++;
     }
 
-    g_strfreev(words);
-    g_free(name);
-
     if (kept_words == total) {
+        g_strfreev(words);
+        g_free(name);
         g_string_free(kept, TRUE);
         return NULL;
     }
 
     if (kept_words == 0) {
+        char *result = g_strdup(first != NULL ? first : "Options");
+
+        g_strfreev(words);
+        g_free(name);
         g_string_free(kept, TRUE);
-        return g_strdup("Options");
+        return result;
     }
 
-    name = g_strdup(kept->str);
-    g_string_free(kept, TRUE);
-    return name;
+    {
+        char *result = g_strdup(kept->str);
+
+        g_strfreev(words);
+        g_free(name);
+        g_string_free(kept, TRUE);
+        return result;
+    }
 }
 
 /*
@@ -1566,11 +1979,38 @@ static void update_button_visibility(WindowOptions *options)
 
 }
 
+static void layout_method_call(GDBusConnection *conn, const char *sender,
+                               const char *path, const char *iface,
+                               const char *method, GVariant *params,
+                               GDBusMethodInvocation *invocation, gpointer data)
+{
+    WindowOptions *options = data;
+
+    (void)conn; (void)sender; (void)path; (void)iface; (void)params;
+
+    if (g_strcmp0(method, "GetLayout") == 0) {
+        g_dbus_method_invocation_return_value(invocation,
+            g_variant_new("(s)", options->layout_json != NULL
+                ? options->layout_json : "{\"version\":1,\"groups\":[]}"));
+        return;
+    }
+    g_dbus_method_invocation_return_dbus_error(invocation,
+        LAYOUT_IFACE ".UnknownMethod", "Unknown method");
+}
+
+static const GDBusInterfaceVTable layout_vtable = {
+    layout_method_call, NULL, NULL, { 0 }
+};
+
+
 static void rebuild_menu(WindowOptions *options)
 {
     GError *error = NULL;
     GMenu *options_menu = NULL;   /* the one Options menu of the window */
+    LayoutBuilder layout = { NULL, 0 };
     guint i;
+
+    layout.json = g_string_new(NULL);
 
     if (options->actions_export_id != 0) {
         g_dbus_connection_unexport_action_group(session, options->actions_export_id);
@@ -1591,11 +2031,27 @@ static void rebuild_menu(WindowOptions *options)
             GObject *popover = g_weak_ref_get(&entry->popover);
 
             entry->exported = popover != NULL &&
-                build_widget_menu(options, inner, popover, 0) > 0;
+                build_widget_menu(options, inner, popover, 0, &layout) > 0;
             if (popover != NULL)
                 g_object_unref(popover);
         } else {
             entry->exported = append_items(options, inner, entry->source, 0) > 0;
+            if (entry->buttons->len > 0) {
+                GObject *button = entry_button(entry, 0);
+
+                if (button != NULL) {
+                    gpointer popover = gtk4.menu_button_get_popover(button);
+
+                    if (popover != NULL) {
+                        int rows = collect_layout_rows(options, inner, popover, 0, &layout);
+
+                        if (rows > 0)
+                            entry->exported = TRUE;
+                        debug("model entry %s: %d layout row(s)", entry->name, rows);
+                    }
+                    g_object_unref(button);
+                }
+            }
         }
         if (!entry->exported) {
             g_object_unref(inner);
@@ -1620,6 +2076,12 @@ static void rebuild_menu(WindowOptions *options)
     }
 
 
+    g_free(options->layout_json);
+    options->layout_json = layout.groups > 0
+        ? g_strdup_printf("{\"version\":1,\"groups\":[%s]}", layout.json->str)
+        : NULL;
+    g_string_free(layout.json, TRUE);
+
     options->actions_export_id = g_dbus_connection_export_action_group(
         session, options->path, G_ACTION_GROUP(options->actions), &error);
     if (error != NULL)
@@ -1632,37 +2094,54 @@ static void rebuild_menu(WindowOptions *options)
 /* The applet's registry                                                 */
 /* --------------------------------------------------------------------- */
 
+typedef struct {
+    GWeakRef window;
+    WindowOptions *owner;
+} RegisterRequest;
+
 static void on_register_done(GObject *source, GAsyncResult *result, gpointer data)
 {
-    WindowOptions *options = data;
+    RegisterRequest *request = data;
+    GObject *window = g_weak_ref_get(&request->window);
+    WindowOptions *options = window != NULL
+        ? g_object_get_data(window, DATA_KEY) : NULL;
     GError *error = NULL;
     GVariant *reply;
 
-    options->registering = FALSE;
+    if (options != request->owner)
+        options = NULL;
 
     reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
-    debug("register %u: %s", options->xid,
-          reply != NULL ? "ok" : (error != NULL ? error->message : "?"));
-    if (reply != NULL) {
-        options->registered = TRUE;
-        options->registered_at = g_get_monotonic_time();
-        g_variant_unref(reply);
-        update_button_visibility(options);
-        return;
-    }
-
-    if (error != NULL) {
-        /* No applet on the bus: the menu is not shown anywhere, so the buttons
-         * have to come back. */
-        if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))
+    if (options != NULL) {
+        options->registering = FALSE;
+        debug("register %u: %s", options->xid,
+              reply != NULL ? "ok" : (error != NULL ? error->message : "?"));
+        if (reply != NULL) {
+            options->registered = TRUE;
+            options->registered_at = g_get_monotonic_time();
             update_button_visibility(options);
-        g_error_free(error);
+        } else if (error != NULL &&
+                   (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+                    g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))) {
+            /* No applet on the bus: the menu is not shown anywhere, so the
+             * buttons have to come back. */
+            update_button_visibility(options);
+        }
     }
+    if (reply != NULL)
+        g_variant_unref(reply);
+    if (error != NULL)
+        g_error_free(error);
+    if (window != NULL)
+        g_object_unref(window);
+    g_weak_ref_clear(&request->window);
+    g_free(request);
 }
 
 static void register_options(WindowOptions *options)
 {
+    RegisterRequest *request;
+
     if (options->registered || options->registering || session == NULL)
         return;
 
@@ -1674,11 +2153,14 @@ static void register_options(WindowOptions *options)
     options->attempts++;
 
     options->registering = TRUE;
+    request = g_new0(RegisterRequest, 1);
+    request->owner = options;
+    g_weak_ref_init(&request->window, options->window);
     g_dbus_connection_call(
         session, OPTIONS_SERVICE, OPTIONS_OBJECT, OPTIONS_IFACE, "RegisterOptions",
         g_variant_new("(uso)", options->xid,
                       g_dbus_connection_get_unique_name(session), options->path),
-        NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, on_register_done, options);
+        NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, on_register_done, request);
 }
 
 static void unregister_options(WindowOptions *options)
@@ -1748,11 +2230,15 @@ static void free_options(WindowOptions *options)
             g_dbus_connection_unexport_action_group(session, options->actions_export_id);
         if (options->export_id != 0)
             g_dbus_connection_unexport_menu_model(session, options->export_id);
+        if (options->layout_registration_id != 0)
+            g_dbus_connection_unregister_object(session, options->layout_registration_id);
     }
     if (options->actions != NULL)
         g_object_unref(options->actions);
     if (options->wrapper != NULL)
         g_object_unref(options->wrapper);
+    g_free(options->layout_json);
+    g_free(options->layout_path);
     g_free(options->path);
     g_free(options);
 }
@@ -1954,6 +2440,12 @@ static GPtrArray *collect_menus(gpointer window, WindowOptions *options)
         }
 
         signature = model_signature(options, model);
+        {
+            gpointer popover = gtk4.menu_button_get_popover(button);
+
+            if (popover != NULL)
+                signature = signature * 31 + model_rows_signature(popover, 0);
+        }
 
         for (j = 0; j < menus->len; j++) {
             MenuEntry *existing = g_ptr_array_index(menus, j);
@@ -2005,11 +2497,30 @@ static WindowOptions *create_options(gpointer window, gboolean allow_empty)
     options = g_new0(WindowOptions, 1);
     options->window = window;
     options->xid = window_xid(window);
-    options->path = g_strdup_printf(EXPORT_PREFIX "%u", next_options++);
+    options->path = g_strdup_printf(EXPORT_PREFIX "%u", next_options);
+    options->layout_path = g_strdup_printf(LAYOUT_PREFIX "%u", next_options);
+    next_options++;
     options->wrapper = g_menu_new();
     options->actions = g_simple_action_group_new();
     options->menus = menus;
     rebuild_menu(options);
+
+    {
+        static GDBusNodeInfo *layout_info = NULL;
+
+        if (layout_info == NULL)
+            layout_info = g_dbus_node_info_new_for_xml(layout_xml, NULL);
+        if (layout_info != NULL && session != NULL) {
+            options->layout_registration_id = g_dbus_connection_register_object(
+                session, options->layout_path, layout_info->interfaces[0],
+                &layout_vtable, options, NULL, &error);
+            if (error != NULL) {
+                g_error_free(error);
+                error = NULL;
+                options->layout_registration_id = 0;
+            }
+        }
+    }
 
     options->export_id = g_dbus_connection_export_menu_model(
         session, options->path, G_MENU_MODEL(options->wrapper), &error);
@@ -2029,8 +2540,6 @@ static WindowOptions *create_options(gpointer window, gboolean allow_empty)
  * Take a menu the application is about to open in the window, and show it in
  * the panel instead.  Returns true when the popover was taken.
  */
-static GHashTable *rejected_popovers = NULL;
-
 static gboolean export_widget_popover(gpointer popover)
 {
     gpointer window, button;
@@ -2050,9 +2559,7 @@ static gboolean export_widget_popover(gpointer popover)
 
     /* Popovers that are not menus (a date picker, a colour picker) are looked
      * at once and then left alone. */
-    if (rejected_popovers == NULL)
-        rejected_popovers = g_hash_table_new(NULL, NULL);
-    if (g_hash_table_contains(rejected_popovers, popover))
+    if (g_object_get_data(G_OBJECT(popover), REJECTED_KEY) != NULL)
         return FALSE;
 
     window = gtk4.widget_get_root(popover);
@@ -2096,12 +2603,12 @@ static gboolean export_widget_popover(gpointer popover)
     }
 
     menu = g_menu_new();
-    count = build_widget_menu(options, menu, popover, 0);
+    count = build_widget_menu(options, menu, popover, 0, NULL);
     debug("popover %s: %d item(s), score %d", G_OBJECT_TYPE_NAME(popover), count,
           model_score(G_MENU_MODEL(menu), 0));
     if (count < 2 || model_score(G_MENU_MODEL(menu), 0) < MIN_SCORE) {
         g_object_unref(menu);
-        g_hash_table_add(rejected_popovers, popover);
+        g_object_set_data(G_OBJECT(popover), REJECTED_KEY, GINT_TO_POINTER(1));
         return FALSE;
     }
 
@@ -2377,16 +2884,18 @@ static gboolean symbols_ready(void *gtk)
     gtk4.widget_activate = dlsym(gtk, "gtk_widget_activate");
     gtk4.label_get_type = dlsym(gtk, "gtk_label_get_type");
     gtk4.label_get_label = dlsym(gtk, "gtk_label_get_label");
+    gtk4.widget_get_css_classes = dlsym(gtk, "gtk_widget_get_css_classes");
     gtk4.separator_get_type = dlsym(gtk, "gtk_separator_get_type");
 
 
     return gtk4.application_get_type && gtk4.application_get_windows &&
-           gtk4.window_get_type && gtk4.menu_button_get_type &&
+           gtk4.window_get_type && gtk4.window_get_application &&
+           gtk4.menu_button_get_type &&
            gtk4.menu_button_get_menu_model && gtk4.menu_button_get_popover &&
            gtk4.popover_menu_get_type && gtk4.popover_menu_get_menu_model &&
            gtk4.widget_get_first_child && gtk4.widget_get_next_sibling &&
            gtk4.widget_get_visible && gtk4.widget_set_visible &&
-           gtk4.widget_activate_action_variant;
+           gtk4.widget_activate && gtk4.widget_activate_action_variant;
 }
 
 /*
@@ -2399,12 +2908,47 @@ static gboolean symbols_ready(void *gtk)
  * an interpreter that loads GTK later (a GJS application, such as Characters,
  * loads it with its imports) has not: the caller retries until it does.
  */
-static gboolean start(void)
+/* How often, and how long, a process that has not loaded GTK4 yet is checked. */
+#define START_RETRY_MS 250
+#define START_RETRIES 480
+
+static guint start_attempts = 0;
+static gboolean session_connecting = FALSE;
+
+static gboolean retry_start(gpointer data);
+
+static void on_session_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
     GError *error = NULL;
+
+    (void)source;
+    (void)data;
+    session_connecting = FALSE;
+    session = g_bus_get_finish(result, &error);
+    if (session == NULL) {
+        debug("no session bus: %s", error != NULL ? error->message : "?");
+        if (error != NULL)
+            g_error_free(error);
+        start_attempts++;
+        if (start_attempts < START_RETRIES)
+            g_timeout_add(START_RETRY_MS, retry_start, NULL);
+        return;
+    }
+
+    g_dbus_connection_signal_subscribe(
+        session, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+        "/org/freedesktop/DBus", OPTIONS_SERVICE, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_registry_owner_changed, NULL, NULL);
+
+    pass(NULL);
+    g_timeout_add_seconds(1, pass, NULL);
+}
+
+static gboolean start(void)
+{
     void *gtk;
 
-    if (session != NULL)
+    if (session != NULL || session_connecting)
         return TRUE;
 
     gtk = dlopen("libgtk-4.so.1", RTLD_NOLOAD | RTLD_LAZY);
@@ -2413,30 +2957,10 @@ static gboolean start(void)
     if (!symbols_ready(gtk))
         return FALSE;
 
-    session = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
-    if (session == NULL) {
-        debug("no session bus: %s", error != NULL ? error->message : "?");
-        if (error != NULL)
-            g_error_free(error);
-        return FALSE;
-    }
-    debug("started, gtk %p", gtk);
-
-    g_dbus_connection_signal_subscribe(
-        session, "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
-        "/org/freedesktop/DBus", OPTIONS_SERVICE, G_DBUS_SIGNAL_FLAGS_NONE,
-        on_registry_owner_changed, NULL, NULL);
-
-    pass(NULL);
-    g_timeout_add(1000, pass, NULL);
+    session_connecting = TRUE;
+    g_bus_get(G_BUS_TYPE_SESSION, NULL, on_session_ready, NULL);
     return TRUE;
 }
-
-/* How often, and how long, a process that has not loaded GTK4 yet is checked. */
-#define START_RETRY_MS 250
-#define START_RETRIES 480
-
-static guint start_attempts = 0;
 
 static gboolean retry_start(gpointer data)
 {
