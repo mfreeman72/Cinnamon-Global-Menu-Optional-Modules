@@ -18,6 +18,12 @@ MODULE="appmenu-gtk-module"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="$SCRIPT_DIR/$UUID/files/$UUID"
 APPLET_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/cinnamon/applets/$UUID"
+# The module package has no applet sources: then only the modules are installed
+# and removed, and the applet from Cinnamon Spices is left alone.
+HAS_APPLET=0
+if [ -f "$SRC_DIR/applet.js" ]; then
+    HAS_APPLET=1
+fi
 GTK_INI="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/settings.ini"
 XSETTINGS_SCHEMA="org.cinnamon.settings-daemon.plugins.xsettings"
 
@@ -448,7 +454,7 @@ PY
 uninstall() {
     disable_flatpak_access
     # The module package leaves the applet alone: it comes from Spices.
-    if [ "${MODULES_ONLY:-0}" = 1 ]; then
+    if [ "${MODULES_ONLY:-0}" = 1 ] || [ "$HAS_APPLET" = 0 ]; then
         info "Kept $APPLET_DIR: the applet is not part of the module package"
     else
         rm -rf "$APPLET_DIR"
@@ -519,8 +525,12 @@ fi
 
 if [ "$MODULES_ONLY" = 1 ]; then
     info "Installing the GTK modules only; the applet comes from Cinnamon Spices"
-else
+elif [ "$HAS_APPLET" = 1 ]; then
     install_applet
+else
+    MODULES_ONLY=1
+    info "No applet sources in this folder; installing the GTK modules only"
+    info "The applet comes from Cinnamon Spices"
 fi
 
 build_options_module
